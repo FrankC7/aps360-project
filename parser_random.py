@@ -44,10 +44,12 @@ def parse_inkml(file_path):
     return strokes, latex_truth
 
 
-def render_to_canvas(strokes, target_h=128, target_w=400, stroke_thickness=None):
+def render_to_canvas(
+    strokes, target_h=256, target_w=800, stroke_thickness=None
+):
     """Renders coordinates into an aspect-preserved space with white-space padding,
 
-    randomized stroke thickness, and Gaussian blur.
+    proportions scaled for 256x800 resolution, and Gaussian blur.
     """
     all_coords = [pt for stroke in strokes for pt in stroke]
     if not all_coords:
@@ -60,13 +62,14 @@ def render_to_canvas(strokes, target_h=128, target_w=400, stroke_thickness=None)
     width = max(int(max_x - min_x), 1)
     height = max(int(max_y - min_y), 1)
 
-    margin = 10
+    margin = 15
     temp_img = (
         np.ones((height + 2 * margin, width + 2 * margin), dtype=np.uint8) * 255
     )
 
+    # Scale stroke thickness up for high-resolution images
     if stroke_thickness is None:
-        stroke_thickness = random.randint(1, 4)
+        stroke_thickness = random.randint(3, 7)
 
     for stroke in strokes:
         points = [
@@ -118,49 +121,37 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
     split_metadata = {}
 
     for i, file_path in enumerate(inkml_files):
-        # 1. Determine the exact relative directory chain underneath input_dir
-        # If file_path is './crohme2019/crohme2019/train/KAIST/sub_a/file.inkml'
-        # rel_path becomes 'train/KAIST/sub_a/file.inkml'과 'rel_dir' becomes 'train/KAIST/sub_a'
         rel_path = os.path.relpath(file_path, input_dir)
         rel_dir = os.path.dirname(rel_path)
 
-        # 2. Re-create the folder hierarchy recursively under 'output_dir'
         target_subfolder = os.path.join(output_dir, rel_dir)
         os.makedirs(target_subfolder, exist_ok=True)
 
-        # Output target setup
         base_name = os.path.splitext(os.path.basename(file_path))[0]
         img_name = f"{base_name}.{image_format}"
         img_path = os.path.join(target_subfolder, img_name)
 
-        # Parsing and conversion
         strokes, latex = parse_inkml(file_path)
         if not strokes:
             continue
 
-        image_data = render_to_canvas(strokes)
+        # Render dynamically to 256x800 resolution
+        image_data = render_to_canvas(strokes, target_h=256, target_w=800)
         cv2.imwrite(img_path, image_data)
 
-        # 3. Handle structure-safe tracking for metadata.csv
-        # Use the first directory depth identifier as the split key
         parts = rel_dir.split(os.sep) if rel_dir else []
         split_key = parts[0] if parts else "default"
 
         if split_key not in split_metadata:
             split_metadata[split_key] = []
 
-        # Find the absolute folder where this partition's metadata.csv will live
         csv_parent_dir = (
             output_dir
             if split_key == "default"
             else os.path.join(output_dir, split_key)
         )
 
-        # Resolve path to the image relative to where metadata.csv is located
-        # Instead of just "file.png", this records "KAIST/sub_a/file.png" so the CSV path stays valid
         rel_img_path = os.path.relpath(img_path, csv_parent_dir)
-
-        # Normalize windows backward-slash separators to standard cross-platform forward-slashes
         rel_img_path_csv = rel_img_path.replace(os.sep, "/")
 
         split_metadata[split_key].append(
@@ -170,7 +161,6 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
         if (i + 1) % 100 == 0 or (i + 1) == len(inkml_files):
             print(f"Processed {i+1}/{len(inkml_files)} files...")
 
-    # Save matching metadata.csv files inside each target partition folder
     for split, records in split_metadata.items():
         if split == "default":
             split_csv_path = os.path.join(output_dir, "metadata.csv")
@@ -187,9 +177,8 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
 
 
 if __name__ == "__main__":
-    # Ensure this matches the absolute/relative root path to your folder
-    SOURCE_FOLDER = "./misc/archive/crohme2019/crohme2019"
-    DESTINATION_FOLDER = "./crohme_processed"
+    SOURCE_FOLDER = "./data/misc/archive/crohme2019/crohme2019"
+    DESTINATION_FOLDER = "./data/crohme_processed"
 
     preserved_batch_convert(
         input_dir=SOURCE_FOLDER,

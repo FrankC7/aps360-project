@@ -15,7 +15,7 @@ from model import HMER_Model
 # =====================================================================
 # HYPERPARAMETERS & CONFIGURATIONS
 # =====================================================================
-EPOCHS = 50
+EPOCHS = 20
 BATCH_SIZE = 16
 LEARNING_RATE = 3e-4  # Optimized for AdamW parameter convergence
 CLIP_NORM = 2.0  # Tighter, safer gradient clipper boundaries
@@ -444,7 +444,14 @@ def main():
         is_best = val_loss < best_val_loss
         if is_best:
             best_val_loss = val_loss
-            best_checkpoint_path = os.path.join(SAVE_DIR, "best_hmer_model.pth")
+
+            # Dynamically compile the filename of the checkpoint based on hyperparameters
+            model_filename = (
+                f"best_hmer_ep{EPOCHS}_bs{BATCH_SIZE}_lr{LEARNING_RATE}_"
+                f"emb{EMBED_DIM}_enc{ENCODER_DIM}_dec{DECODER_DIM}.pth"
+            )
+            best_checkpoint_path = os.path.join(SAVE_DIR, model_filename)
+
             torch.save(
                 {
                     "epoch": epoch,
