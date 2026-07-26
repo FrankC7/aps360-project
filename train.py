@@ -15,9 +15,9 @@ from model import HMER_Model
 # =====================================================================
 # HYPERPARAMETERS & CONFIGURATIONS
 # =====================================================================
-EPOCHS = 20
-BATCH_SIZE = 16
-LEARNING_RATE = 3e-4  # Optimized for AdamW parameter convergence
+EPOCHS = 50
+BATCH_SIZE = 32
+LEARNING_RATE = 1e-3 
 CLIP_NORM = 2.0  # Tighter, safer gradient clipper boundaries
 SEED = 42
 
