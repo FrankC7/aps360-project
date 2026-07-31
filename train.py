@@ -1,5 +1,7 @@
+import gc
 import os
 import random
+import time
 import editdistance
 import numpy as np
 import torch
@@ -15,18 +17,20 @@ from model import HMER_Model
 # =====================================================================
 # HYPERPARAMETERS & CONFIGURATIONS
 # =====================================================================
-EPOCHS = 50
-BATCH_SIZE = 32
-LEARNING_RATE = 1e-3 
-CLIP_NORM = 2.0  # Tighter, safer gradient clipper boundaries
+EPOCHS = 200
+
+# memory safe layout configuration
+PHYSICAL_BATCH_SIZE = 8  # Reduced actual input batch on GPU to fit VRAM
+ACCUMULATION_STEPS = 4  # Gradient steps accumulated (8 * 4 = virtual batch size of 32)
+
+LEARNING_RATE = 1e-3
+CLIP_NORM = 2.0
 SEED = 42
 
-# Network dimensions
 EMBED_DIM = 256
 ENCODER_DIM = 512
 DECODER_DIM = 512
 
-# File paths & Folder directories
 TRAIN_TXT = "data/crohme2019/crohme2019_train.txt"
 VAL_TXT = "data/crohme2019/crohme2019_valid.txt"
 DATA_DIR = "data"
@@ -34,21 +38,12 @@ SAVE_DIR = "./checkpoints"
 
 NUM_WORKERS = 2
 
-# Tokenizer Constants
 PAD_IDX = 0
 SOS_IDX = 1
 EOS_IDX = 2
 
 
-# =====================================================================
-# Explicit Weight Initialization Logic (MPS Compatible)
-# =====================================================================
 def init_weights(m):
-    """Initializes models with healthy variance targets prior to batch processing.
-
-    Replaced orthogonal_ bounds with xavier_uniform_ to ensure full Apple
-    Silicon MPS stability without falling back to CPU matrices.
-    """
     if isinstance(m, nn.Conv2d):
         nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
     elif isinstance(m, nn.BatchNorm2d):
@@ -65,9 +60,6 @@ def init_weights(m):
         nn.init.constant_(m.bias_hh, 0.0)
 
 
-# =====================================================================
-# 1. Custom Vocabulary Class
-# =====================================================================
 class Vocabulary:
 
     def __init__(self):
@@ -108,7 +100,7 @@ class Vocabulary:
             self.idx_to_token.append(token)
 
     def build_vocab(self, txt_path):
-        print(f"Building Vocabulary mapping from: {txt_path} ...")
+        print(f"Building Vocabulary from: {txt_path} ...")
         with open(txt_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -117,7 +109,7 @@ class Vocabulary:
                 _, label_str = line.split("\t", 1)
                 for token in label_str.split():
                     self.add_token(token)
-        print(f"Vocabulary successfully built! Total Size: {len(self)}")
+        print(f"Vocabulary built. Total Size: {len(self)}")
 
     def numericalize(self, tokens):
         indices = [self.sos_idx]
@@ -140,9 +132,6 @@ class Vocabulary:
         return len(self.idx_to_token)
 
 
-# =====================================================================
-# 2. Dataset Reader with safe scale normalization
-# =====================================================================
 class CROHMEDataset(Dataset):
 
     def __init__(
@@ -205,7 +194,6 @@ class CROHMEDataset(Dataset):
         tgt_h, tgt_w = self.target_size
         image.thumbnail((tgt_w - 4, tgt_h - 4), Image.Resampling.LANCZOS)
 
-        # Apply robust scale adjustments during training on the raw PIL canvas
         if self.is_training:
             scale_factor = random.uniform(0.8, 1.2)
             max_w_scale = (tgt_w - 4) / image.width
@@ -242,9 +230,6 @@ class HMERCollator:
         return images, padded_targets
 
 
-# =====================================================================
-# 3. Model Evaluation Details
-# =====================================================================
 def evaluate_epoch_metrics(logits, targets, vocab):
     preds = logits.argmax(dim=-1).cpu().numpy()
     gts = targets[:, 1:].cpu().numpy()
@@ -272,40 +257,69 @@ def evaluate_epoch_metrics(logits, targets, vocab):
 
 
 # =====================================================================
-# 4. Training loop steps routines
+# Memory-Efficient Training & Validation Loops
 # =====================================================================
 def train_one_epoch(
-    model, loader, optimizer, criterion, device, tf_ratio, clip_norm=2.0
+    model,
+    loader,
+    optimizer,
+    criterion,
+    device,
+    tf_ratio,
+    scaler,
+    use_amp,
+    clip_norm=2.0,
+    accum_steps=4,
 ):
     model.train()
     total_loss = 0.0
+    optimizer.zero_grad()
 
     pbar = tqdm(loader, desc="Training", leave=False, ncols=100)
-    for images, targets in pbar:
-        images = images.to(device)
-        targets = targets.to(device)
+    for i, (images, targets) in enumerate(pbar):
+        # non_blocking=True improves pipeline streaming speeds for pinned RAM
+        images = images.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
 
-        optimizer.zero_grad()
+        # Autocasting context speeds up execution and halves step activation memory
+        with torch.amp.autocast(
+            device_type="cuda", dtype=torch.float16, enabled=use_amp
+        ):
+            logits, _ = model(images, targets, teacher_forcing_ratio=tf_ratio)
 
-        logits, _ = model(images, targets, teacher_forcing_ratio=tf_ratio)
+            out_vocab_dim = logits.size(-1)
+            loss_logits = logits.contiguous().view(-1, out_vocab_dim)
+            loss_targets = targets[:, 1:].contiguous().view(-1)
 
-        out_vocab_dim = logits.size(-1)
-        loss_logits = logits.contiguous().view(-1, out_vocab_dim)
-        loss_targets = targets[:, 1:].contiguous().view(-1)
+            # Divide loss to account for gradient accumulation updates
+            loss = criterion(loss_logits, loss_targets) / accum_steps
 
-        loss = criterion(loss_logits, loss_targets)
-        loss.backward()
+        # Use the AMP transition scaler to prevent FP16 underflow
+        if use_amp:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
 
-        nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
-        optimizer.step()
+        # Step and update optimizer weights on accumulation borders
+        if (i + 1) % accum_steps == 0 or (i + 1) == len(loader):
+            if use_amp:
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+                optimizer.step()
 
-        total_loss += loss.item()
-        pbar.set_postfix(Loss=loss.item())
+            optimizer.zero_grad()
+
+        total_loss += loss.item() * accum_steps
+        pbar.set_postfix(Loss=loss.item() * accum_steps)
 
     return total_loss / len(loader)
 
 
-def validate_one_epoch(model, loader, criterion, vocab, device):
+def validate_one_epoch(model, loader, criterion, vocab, device, use_amp):
     model.eval()
     total_loss = 0.0
     total_edit_err = 0.0
@@ -315,17 +329,20 @@ def validate_one_epoch(model, loader, criterion, vocab, device):
         for images, targets in tqdm(
             loader, desc="Validating", leave=False, ncols=100
         ):
-            images = images.to(device)
-            targets = targets.to(device)
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
 
-            logits, _ = model(images, targets, teacher_forcing_ratio=0.0)
+            with torch.amp.autocast(
+                device_type="cuda", dtype=torch.float16, enabled=use_amp
+            ):
+                logits, _ = model(images, targets, teacher_forcing_ratio=0.0)
 
-            out_vocab_dim = logits.size(-1)
-            loss_logits = logits.contiguous().view(-1, out_vocab_dim)
-            loss_targets = targets[:, 1:].contiguous().view(-1)
+                out_vocab_dim = logits.size(-1)
+                loss_logits = logits.contiguous().view(-1, out_vocab_dim)
+                loss_targets = targets[:, 1:].contiguous().view(-1)
 
-            loss = criterion(loss_logits, loss_targets)
-            total_loss += loss.item()
+                loss = criterion(loss_logits, loss_targets)
+                total_loss += loss.item()
 
             edit_err, exact_acc = evaluate_epoch_metrics(logits, targets, vocab)
             total_edit_err += edit_err
@@ -339,9 +356,6 @@ def validate_one_epoch(model, loader, criterion, vocab, device):
     )
 
 
-# =====================================================================
-# 5. Main Execution Entrypoint
-# =====================================================================
 def main():
     random.seed(SEED)
     np.random.seed(SEED)
@@ -355,6 +369,7 @@ def main():
     else:
         device = torch.device("cpu")
 
+    is_cuda = "cuda" in str(device)
     print(f"System configured computing target device: {device}")
 
     vocab = Vocabulary()
@@ -370,20 +385,23 @@ def main():
         VAL_TXT, vocab, data_dir=DATA_DIR, is_training=False
     )
 
+    # pin_memory speeds up Host-to-Device data transitions
     train_loader = DataLoader(
         train_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=PHYSICAL_BATCH_SIZE,
         shuffle=True,
         collate_fn=collator,
         num_workers=NUM_WORKERS,
         drop_last=True,
+        pin_memory=is_cuda,
     )
     val_loader = DataLoader(
         val_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=PHYSICAL_BATCH_SIZE,
         shuffle=False,
         collate_fn=collator,
         num_workers=NUM_WORKERS,
+        pin_memory=is_cuda,
     )
 
     model = HMER_Model(
@@ -396,25 +414,31 @@ def main():
         decoder_dim=DECODER_DIM,
     ).to(device)
 
-    # Apply stable weight initialization
     model.apply(init_weights)
 
     criterion = nn.CrossEntropyLoss(
         ignore_index=vocab.pad_idx, label_smoothing=0.1
     )
 
+    # Use a fused optimizer if using CUDA to speed up parameter updates
     optimizer = optim.AdamW(
-        model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4
+        model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4, fused=is_cuda
     )
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=EPOCHS, eta_min=1e-6
     )
 
+    # Dynamic CUDA Gradient Scaler Initialization
+    scaler = torch.amp.GradScaler("cuda", enabled=is_cuda)
+
     best_val_loss = float("inf")
     os.makedirs(SAVE_DIR, exist_ok=True)
 
-    print("\nStarting Updated and Evaluated HMER Coverage Network Training!")
+    print("\nStarting HMER Training")
     for epoch in range(1, EPOCHS + 1):
+        # Start timer for the current epoch
+        epoch_start_time = time.perf_counter()
+
         tf_ratio = max(0.20, 1.0 - (epoch - 1) / EPOCHS)
         print(
             f"\n--- Epoch {epoch:02d}/{EPOCHS:02d} (Teacher Forcing: {tf_ratio:.2%}) ---"
@@ -427,10 +451,13 @@ def main():
             criterion,
             device,
             tf_ratio,
-            CLIP_NORM,
+            scaler,
+            use_amp=is_cuda,
+            clip_norm=CLIP_NORM,
+            accum_steps=ACCUMULATION_STEPS,
         )
         val_loss, val_edit, val_exact = validate_one_epoch(
-            model, val_loader, criterion, vocab, device
+            model, val_loader, criterion, vocab, device, use_amp=is_cuda
         )
 
         scheduler.step()
@@ -438,17 +465,14 @@ def main():
         print(
             f"Epoch {epoch:02d}/{EPOCHS:02d} | "
             f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | "
-            f"Val Character Error Rate: {val_edit:.4%} | Val Exact Match: {val_exact:.4%}"
+            f"Val CER: {val_edit:.4%} | Val Exact Match: {val_exact:.4%}"
         )
 
         is_best = val_loss < best_val_loss
         if is_best:
             best_val_loss = val_loss
-
-            # Dynamically compile the filename of the checkpoint based on hyperparameters
             model_filename = (
-                f"best_hmer_ep{EPOCHS}_bs{BATCH_SIZE}_lr{LEARNING_RATE}_"
-                f"emb{EMBED_DIM}_enc{ENCODER_DIM}_dec{DECODER_DIM}.pth"
+                f"best_hmer_ep{EPOCHS}_vbs32_lr{LEARNING_RATE}_em{EMBED_DIM}.pth"
             )
             best_checkpoint_path = os.path.join(SAVE_DIR, model_filename)
 
@@ -462,9 +486,17 @@ def main():
                 },
                 best_checkpoint_path,
             )
-            print(
-                f"Successfully saved new best model to {best_checkpoint_path}\n"
-            )
+            print(f"Saved new best model to {best_checkpoint_path}")
+
+        # Explicitly release references and clear your memory caches
+        gc.collect()
+        if is_cuda:
+            torch.cuda.empty_cache()
+
+        # Stop timer, calculate and display duration
+        epoch_duration = time.perf_counter() - epoch_start_time
+        mins, secs = divmod(epoch_duration, 60)
+        print(f"Epoch Training Time: {int(mins)}m {secs:.2f}s\n")
 
 
 if __name__ == "__main__":

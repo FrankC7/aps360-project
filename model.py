@@ -3,6 +3,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as checkpoint
 
 
 class SinusoidalPositionalEncoding2D(nn.Module):
@@ -108,11 +109,7 @@ class ResNetBlock(nn.Module):
 
 
 class CNNEncoder(nn.Module):
-    """ResNet-based Encoder designed for 128x400 math images.
-
-    Preserves structural height resolution (8 px) to avoid blending small
-    symbols like decimals, commas, and inequalities.
-    """
+    """ResNet-based Encoder designed for 128x400 math images."""
 
     def __init__(self, out_channels=512):
         super(CNNEncoder, self).__init__()
@@ -123,13 +120,9 @@ class CNNEncoder(nn.Module):
         self.bn_init = nn.BatchNorm2d(64)
         self.relu = nn.ReLU(inplace=True)
 
-        # Downsample Block 1: 128x400 -> 64x200
         self.layer1 = ResNetBlock(64, 128, stride=2)
-        # Downsample Block 2: 64x200 -> 32x100
         self.layer2 = ResNetBlock(128, 256, stride=2)
-        # Downsample Block 3: 32x100 -> 16x50
         self.layer3 = ResNetBlock(256, 256, stride=2)
-        # Downsample Block 4: 16x50 -> 8x50
         self.layer4 = nn.Sequential(
             nn.Conv2d(
                 256,
@@ -144,19 +137,25 @@ class CNNEncoder(nn.Module):
         )
         self.layer5 = ResNetBlock(512, out_channels)
 
-        # Height is now preserved at 8 (vs. the previous 4)
         self.pos_encoder = SinusoidalPositionalEncoding2D(
             out_channels, height=8, width=50
         )
 
     def forward(self, x):
         x = self.relu(self.bn_init(self.conv_init(x)))
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
+
+        # Use activation checkpointing during training to save immense activation memory
+        if self.training:
+            x = checkpoint.checkpoint(self.layer1, x, use_reentrant=False)
+            x = checkpoint.checkpoint(self.layer2, x, use_reentrant=False)
+            x = checkpoint.checkpoint(self.layer3, x, use_reentrant=False)
+        else:
+            x = self.layer1(x)
+            x = self.layer2(x)
+            x = self.layer3(x)
+
         x = self.layer4(x)
         features = self.layer5(x)  # Shape: [B, out_channels, 8, 50]
-
         features = self.pos_encoder(features)
 
         batch_size, channels, h, w = features.size()
@@ -168,10 +167,7 @@ class CNNEncoder(nn.Module):
 
 
 class CoverageAttention(nn.Module):
-    """Additive Attention utilizing Layer-Normalized Cumulative Coverage to
-
-    prevent scale-explosion and tanh input saturation.
-    """
+    """Additive Attention utilizing Layer-Normalized Cumulative Coverage."""
 
     def __init__(
         self,
@@ -185,7 +181,6 @@ class CoverageAttention(nn.Module):
         self.W_encoder = nn.Linear(encoder_dim, attn_dim, bias=False)
         self.W_decoder = nn.Linear(decoder_dim, attn_dim, bias=False)
 
-        # Spatial convolution over cumulative scans history
         self.conv_coverage = nn.Conv2d(
             1,
             cov_channels,
@@ -194,15 +189,16 @@ class CoverageAttention(nn.Module):
             bias=False,
         )
         self.W_coverage = nn.Linear(cov_channels, attn_dim, bias=False)
-
-        # Layer normalization prevents tanh saturation as coverage values aggregate over time
         self.norm_coverage = nn.LayerNorm(attn_dim)
         self.v_attn = nn.Linear(attn_dim, 1)
 
-    def forward(self, encoder_outputs, decoder_hidden, coverage):
+    def forward(self, encoder_outputs, decoder_hidden, coverage, enc_proj=None):
         B, seq_len, _ = encoder_outputs.size()
 
-        enc_proj = self.W_encoder(encoder_outputs)  # [B, seq_len, attn_dim]
+        # Re-use precomputed projection if sent, preventing scale-explosion of dynamic graphs
+        if enc_proj is None:
+            enc_proj = self.W_encoder(encoder_outputs)  # [B, seq_len, attn_dim]
+
         dec_proj = self.W_decoder(decoder_hidden).unsqueeze(
             1
         )  # [B, 1, attn_dim]
@@ -214,7 +210,6 @@ class CoverageAttention(nn.Module):
         )  # [B, seq_len, cov_channels]
         cov_proj = self.W_coverage(cov_feature)  # [B, seq_len, attn_dim]
 
-        # Normalize cumulative magnitude bounds
         cov_proj = self.norm_coverage(cov_proj)
 
         # Scale-controlled alignment scoring
@@ -233,6 +228,7 @@ class CoverageAttention(nn.Module):
 
 
 class RNNDecoder(nn.Module):
+
     def __init__(
         self,
         vocab_size,
@@ -267,12 +263,21 @@ class RNNDecoder(nn.Module):
         return h0, c0
 
     def forward_step(
-        self, prev_token, encoder_outputs, h, c, coverage, height, width
+        self,
+        prev_token,
+        encoder_outputs,
+        h,
+        c,
+        coverage,
+        height,
+        width,
+        enc_proj=None,
     ):
         embedded = self.embedding(prev_token)
-        context, attn_weights = self.attention(encoder_outputs, h, coverage)
+        context, attn_weights = self.attention(
+            encoder_outputs, h, coverage, enc_proj=enc_proj
+        )
 
-        # Update historical representation with the current attention maps
         coverage = coverage + attn_weights.view(
             attn_weights.size(0), 1, height, width
         )
@@ -288,6 +293,7 @@ class RNNDecoder(nn.Module):
 
 
 class HMER_Model(nn.Module):
+
     def __init__(
         self,
         vocab_size,
@@ -318,6 +324,10 @@ class HMER_Model(nn.Module):
     ):
         batch_size = images.size(0)
         encoder_outputs, h_feat, w_feat = self.encoder(images)
+
+        # Precompute the encoder projection once for the sequence lifecycle!
+        enc_proj = self.decoder.attention.W_encoder(encoder_outputs)
+
         h, c = self.decoder.init_hidden_states(encoder_outputs)
 
         target_len = targets.size(1) if targets is not None else max_len
@@ -333,7 +343,14 @@ class HMER_Model(nn.Module):
 
         for t in range(1, target_len):
             logits, h, c, attn_weights, coverage = self.decoder.forward_step(
-                curr_token, encoder_outputs, h, c, coverage, h_feat, w_feat
+                curr_token,
+                encoder_outputs,
+                h,
+                c,
+                coverage,
+                h_feat,
+                w_feat,
+                enc_proj=enc_proj,
             )
 
             all_predicted_logits.append(logits.unsqueeze(1))
@@ -354,7 +371,6 @@ class HMER_Model(nn.Module):
         return all_predicted_logits, all_attentions
 
     def beam_search(self, image, beam_size=3, max_len=150):
-        """Standard Beam Search Decoder for high-accuracy inference testing."""
         self.eval()
         with torch.no_grad():
             batch_size = image.size(0)
@@ -363,20 +379,22 @@ class HMER_Model(nn.Module):
             ), "Beam search is optimized for inference with batch size 1"
 
             encoder_outputs, h_feat, w_feat = self.encoder(image)
+            enc_proj = self.decoder.attention.W_encoder(encoder_outputs)
             h, c = self.decoder.init_hidden_states(encoder_outputs)
 
             coverage = torch.zeros(
                 batch_size, 1, h_feat, w_feat, device=image.device
             )
 
-            # (cumulative_log_prob, sequence, hidden_state_h, hidden_state_c, coverage_mask)
             beams = [(0.0, [self.sos_idx], h, c, coverage)]
 
             for t in range(1, max_len):
                 candidates = []
                 for log_prob, seq, h_state, c_state, cov in beams:
                     if seq[-1] == self.eos_idx:
-                        candidates.append((log_prob, seq, h_state, c_state, cov))
+                        candidates.append(
+                            (log_prob, seq, h_state, c_state, cov)
+                        )
                         continue
 
                     curr_token = torch.tensor(
@@ -396,6 +414,7 @@ class HMER_Model(nn.Module):
                         cov,
                         h_feat,
                         w_feat,
+                        enc_proj=enc_proj,
                     )
 
                     log_probs = F.log_softmax(logits, dim=-1).squeeze(0)
@@ -412,7 +431,6 @@ class HMER_Model(nn.Module):
                             )
                         )
 
-                # Keep top sorted candidate matching beams
                 beams = sorted(candidates, key=lambda x: x[0], reverse=True)[
                     :beam_size
                 ]
@@ -421,4 +439,4 @@ class HMER_Model(nn.Module):
                     break
 
             best_beam = beams[0][1]
-            return best_beam[1:-1]  # Strip SOS and EOS indexes
+            return best_beam[1:-1]

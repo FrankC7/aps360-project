@@ -24,9 +24,14 @@ from train import (
 # Test-specific Configurations
 DATA_DIR = "data"
 TEST_TXT = "data/crohme2019/crohme2019_test.txt"
-CHECKPOINT_PATH = "./checkpoints/best_hmer_model.pth"
-BATCH_SIZE = 16
+# CHECKPOINT_PATH = "./checkpoints/best_hmer_model.pth"
+BATCH_SIZE = 32
 
+EPOCHS = 100
+LEARNING_RATE = 1e-3
+EMBED_DIMENSION = 128
+model_filename = (f"best_hmer_ep{EPOCHS}_vbs32_lr{LEARNING_RATE}_em{EMBED_DIMENSION}.pth")
+CHECKPOINT_PATH = "./checkpoints/" + model_filename
 
 # =====================================================================
 # 1. Custom Dataset & Collator subclassing to map path keys
