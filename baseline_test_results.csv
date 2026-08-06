@@ -1,0 +1,8 @@
+image_path,predicted_latex,ground_truth_latex,exact_match
+data/crohme2019/test/ISICal19_1210_em_874.png,x+a,x+a,1
+data/crohme2019/test/UN19_1027_em_380.png,\Delta\geq3,\Delta\geq3,1
+data/crohme2019/test/UN19_1051_em_742.png,HH,HH,1
+data/crohme2019/test/UN19_1051_em_738.png,a-b,a-b,1
+data/crohme2019/test/UN19_1010_em_142.png,AA,AA,1
+data/crohme2019/test/UN19_1023_em_322.png,a+c,a+c,1
+data/crohme2019/test/UN19wb_1110_em_1025.png,+78,+78,1
