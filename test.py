@@ -24,7 +24,7 @@ from train import (
 # Test-specific Configurations
 DATA_DIR = "data"
 TEST_TXT = "data/crohme2019/crohme2019_test.txt"
-CHECKPOINT_PATH = "./checkpoints/best_hmer_model.pth"
+CHECKPOINT_PATH = "./checkpoints/best_hmer_ep50_vbs32_lr0.001.pth"
 BATCH_SIZE = 16
 
 

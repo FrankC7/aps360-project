@@ -35,12 +35,22 @@ def parse_inkml(file_path):
             strokes.append(coords)
 
     latex_truth = ""
+    normalized_label = ""
     for annot in root.findall(".//ink:annotation", ns):
-        if annot.attrib.get("type") == "truth":
-            latex_truth = annot.text.strip()
-            break
+        ann_type = annot.attrib.get("type")
+        text = annot.text.strip() if annot.text else ""
 
-    return strokes, latex_truth
+        if ann_type == "normalizedLabel" and text:
+            normalized_label = text
+        elif ann_type == "truth" and not latex_truth:
+            latex_truth = text
+        elif ann_type == "label" and not latex_truth and not normalized_label:
+            latex_truth = text
+
+    if not normalized_label:
+        normalized_label = latex_truth
+
+    return strokes, normalized_label
 
 
 def render_to_canvas(strokes, target_h=128, target_w=400, stroke_thickness=2):
@@ -123,7 +133,7 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
         img_path = os.path.join(target_subfolder, img_name)
 
         # Convert
-        strokes, latex = parse_inkml(file_path)
+        strokes, label = parse_inkml(file_path)
         if not strokes:
             continue
 
@@ -137,14 +147,17 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
         if split_key not in split_metadata:
             split_metadata[split_key] = []
 
-        split_metadata[split_key].append({"file_name": img_name, "latex": latex})
+        split_metadata[split_key].append({"file_name": img_name, "latex": label})
 
         if (i + 1) % 100 == 0 or (i + 1) == len(inkml_files):
             print(f"Processed {i+1}/{len(inkml_files)} files...")
 
     # Save matching metadata.csv files inside each target partition folder
     for split, records in split_metadata.items():
-        split_csv_path = os.path.join(output_dir, split, "metadata.csv")
+        split_output_dir = os.path.join(output_dir, split)
+        os.makedirs(split_output_dir, exist_ok=True)
+
+        split_csv_path = os.path.join(split_output_dir, "metadata.csv")
         with open(split_csv_path, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=["file_name", "latex"])
             writer.writeheader()
@@ -156,8 +169,10 @@ def preserved_batch_convert(input_dir, output_dir, image_format="png"):
 
 if __name__ == "__main__":
     # Point this to your top level directory matching your image
-    SOURCE_FOLDER = "./archive/crohme2019/crohme2019"
-    DESTINATION_FOLDER = "./crohme_processed"
+    # SOURCE_FOLDER = "./archive/crohme2019/crohme2019"
+    # DESTINATION_FOLDER = "./crohme_processed"
+    SOURCE_FOLDER = "./mathwriting-2024/test"
+    DESTINATION_FOLDER = "./mathwriting-processed/test"
 
     preserved_batch_convert(
         input_dir=SOURCE_FOLDER,

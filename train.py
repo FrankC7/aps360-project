@@ -15,7 +15,7 @@ from model import HMER_Model
 # =====================================================================
 # HYPERPARAMETERS & CONFIGURATIONS
 # =====================================================================
-EPOCHS = 50
+EPOCHS = 25
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-3 
 CLIP_NORM = 2.0  # Tighter, safer gradient clipper boundaries

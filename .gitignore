@@ -3,3 +3,6 @@ data/
 .vscode
 checkpoints/
 test2/checkpoints2/
+mathwriting-2024/
+mathwriting-processed/
+new_hmer_dataset/
